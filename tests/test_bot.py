@@ -1,15 +1,20 @@
+import io
 import json
-from datetime import datetime, timedelta, timezone
-from dataclasses import replace
 import sqlite3
 import tempfile
+import time
 import unittest
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
 
-from bot import CafeBot
+from bot import CafeBot, process_updates
+from calendar_fa import display, parse
 from settings import load_settings
-from calendar_fa import parse, display
-from storage import Store, normalize_phone
+from storage import Store, normalize_phone, now
+from telegram_api import Telegram, TelegramError
 
 
 class FakeTelegram:
@@ -26,8 +31,14 @@ class FakeTelegram:
 class BotTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.settings = load_settings(Path(__file__).resolve().parents[1] / "config.example.json")
-        self.db = Store(Path(self.tmp.name) / "data" / "test.sqlite3", loyalty_visits=self.settings.loyalty_visits, loyalty_days=self.settings.loyalty_days)
+        self.settings = load_settings(
+            Path(__file__).resolve().parents[1] / "config.example.json"
+        )
+        self.db = Store(
+            Path(self.tmp.name) / "data" / "test.sqlite3",
+            loyalty_visits=self.settings.loyalty_visits,
+            loyalty_days=self.settings.loyalty_days,
+        )
         self.api = FakeTelegram()
         self.bot = CafeBot(self.api, self.db, [10], self.settings)
         self.seq = 1
@@ -88,7 +99,9 @@ class BotTest(unittest.TestCase):
         self.assertEqual(
             callbacks(), {"home"} | {f"cafesection:{key}" for key in self.settings.menu}
         )
-        self.assertEqual(sum(len(section["items"]) for section in self.settings.menu.values()), 3)
+        self.assertEqual(
+            sum(len(section["items"]) for section in self.settings.menu.values()), 3
+        )
         for key in self.settings.menu:
             self.send(20, callback=f"cafesection:{key}")
             self.assertIn(self.settings.menu[key]["title"], self.api.messages[-1][1])
@@ -113,15 +126,16 @@ class BotTest(unittest.TestCase):
             self.send(10, callback=f"newvisit:{cid}")
             self.send(10, callback=f"visitnow:{cid}")
         v = self.db.one("SELECT id FROM visits ORDER BY id DESC")["id"]
-        for desc, qty, amount in [("محصول اول", "۲", "۱۰۰۰"), ("محصول دوم", "۱", "۲۰۰۰")]:
+        for desc, qty, amount in [
+            ("محصول اول", "۲", "۱۰۰۰"),
+            ("محصول دوم", "۱", "۲۰۰۰"),
+        ]:
             self.send(10, callback=f"neworder:{v}")
             for value in (desc, qty, amount):
                 self.send(10, value)
         self.assertEqual(self.db.rank(loyal=True)[0]["id"], cid)
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM orders")["n"], 2)
-        self.assertEqual(
-            self.db.one("SELECT SUM(amount) AS n FROM orders")["n"], 3000
-        )
+        self.assertEqual(self.db.one("SELECT SUM(amount) AS n FROM orders")["n"], 3000)
         self.assertEqual(self.db.rank(search="+12025550123")[0]["id"], cid)
         self.send(10, callback=f"editfield:{cid}:last_name")
         self.send(10, "آزمایشی")
@@ -174,12 +188,14 @@ class BotTest(unittest.TestCase):
             )
         )
         self.send(10, callback=f"sendcampaign:{campaign}")
+        self.bot.process_campaign_delivery()
         self.assertEqual(self.db.one("SELECT status FROM deliveries")["status"], "sent")
         self.send(10, callback=f"message:{cid}")
         self.send(10, "پیام دوم")
         second = self.db.one("SELECT MAX(id) AS id FROM campaigns")["id"]
         self.send(20, callback="opt:0")
         self.send(10, callback=f"sendcampaign:{second}")
+        self.bot.process_campaign_delivery()
         self.assertEqual(
             self.db.one("SELECT status FROM deliveries WHERE campaign_id=?", second)[
                 "status"
@@ -187,20 +203,29 @@ class BotTest(unittest.TestCase):
             "skipped",
         )
         self.send(10, callback=f"discountkind:{cid}:percent")
-        for value in ("۱۵", display((datetime.now(timezone.utc) + timedelta(days=30)).isoformat()).split()[0], "۱"):
+        for value in (
+            "۱۵",
+            display(
+                (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+            ).split()[0],
+            "۱",
+        ):
             self.send(10, value)
         d = self.db.one("SELECT * FROM discounts")
         self.send(20, callback="mydiscounts")
         self.assertIn(d["code"], self.api.messages[-1][1])
-        self.send(10, callback=f'redeempreview:{d["id"]}')
-        self.send(10, callback=f'redeem:{d["id"]}')
-        self.send(10, callback=f'redeem:{d["id"]}')
+        self.send(10, callback=f"redeempreview:{d['id']}")
+        self.send(10, callback=f"redeem:{d['id']}")
+        self.send(10, callback=f"redeem:{d['id']}")
         self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM redemptions")["n"], 1)
 
     def test_custom_identity_menu_and_loyalty_policy(self):
         self.settings = replace(
-            self.settings, cafe_name="کسب‌وکار آزمایشی", currency="ریال",
-            loyalty_visits=2, loyalty_days=14,
+            self.settings,
+            cafe_name="کسب‌وکار آزمایشی",
+            currency="ریال",
+            loyalty_visits=2,
+            loyalty_days=14,
         )
         self.db.close()
         self.db = Store(
@@ -224,6 +249,233 @@ class BotTest(unittest.TestCase):
         self.send(20, callback="club")
         self.assertIn("۱۴ روز اخیر", self.api.messages[-1][1])
         self.assertIn("مشتری وفادار", self.api.messages[-1][1])
+
+    def test_malformed_callbacks_are_rejected_and_next_update_runs(self):
+        cid = self.new_customer()
+        self.connect_customer(cid)
+        for chat, payload in (
+            (20, "opt"),
+            (20, "opt:1:0"),
+            (20, "opt:3"),
+            (20, "mydiscounts:-1"),
+            (10, "visits:1"),
+            (10, "customer:99999999999999999999"),
+            (10, "editfield:1:bad"),
+        ):
+            self.send(chat, callback=payload)
+            self.assertIn("نامعتبر", self.api.messages[-1][1])
+        self.assertFalse(self.db.customer(cid)["marketing_opt_in"])
+        self.send(20, "/start")
+        self.assertEqual(self.api.messages[-1][1], self.settings.welcome)
+
+        with patch.object(
+            self.bot, "handle", side_effect=[IndexError("bad callback"), None]
+        ) as handle:
+            with self.assertLogs(level="ERROR"):
+                offset = process_updates(
+                    self.bot, self.db, [{"update_id": 100}, {"update_id": 101}], 100
+                )
+            self.assertEqual(handle.call_count, 2)
+        self.assertEqual(offset, 102)
+        self.assertEqual(self.db.meta("offset"), "102")
+
+    def test_group_delivery_interleaves_opt_out(self):
+        first = self.new_customer()
+        self.connect_customer(first, 20)
+        second = self.db.insert_record(
+            "customers", ("مشتری", "دوم", "+12025550124", now())
+        )
+        self.db.connect_customer("+12025550124", 21, "test_second")
+        self.send(20, callback="opt:1")
+        self.send(21, callback="opt:1")
+        campaign = self.db.draft_campaign(10, "پیام نمونه", [first, second])
+        self.send(10, callback=f"sendcampaign:{campaign}")
+        self.assertEqual(
+            self.db.one("SELECT COUNT(*) AS n FROM deliveries WHERE status='pending'")[
+                "n"
+            ],
+            2,
+        )
+        self.bot.process_campaign_delivery()
+        self.assertEqual(
+            self.db.one("SELECT status FROM deliveries WHERE customer_id=?", first)[
+                "status"
+            ],
+            "sent",
+        )
+        self.send(21, callback="opt:0")
+        self.bot.process_campaign_delivery()
+        self.assertEqual(
+            self.db.one("SELECT status FROM deliveries WHERE customer_id=?", second)[
+                "status"
+            ],
+            "skipped",
+        )
+        self.assertEqual(
+            self.db.one("SELECT status FROM campaigns WHERE id=?", campaign)["status"],
+            "done",
+        )
+        self.assertFalse(
+            any(
+                chat == 21 and "پیام نمونه" in text
+                for chat, text, _ in self.api.messages
+            )
+        )
+
+    def test_rate_limit_retry_and_resume_pending_after_restart(self):
+        cid = self.new_customer()
+        self.connect_customer(cid)
+        self.send(20, callback="opt:1")
+        campaign = self.db.draft_campaign(10, "پیام نمونه", [cid])
+        self.send(10, callback=f"sendcampaign:{campaign}")
+        with patch.object(
+            self.api, "send", side_effect=TelegramError(429, 30)
+        ) as failed_send:
+            self.assertTrue(self.bot.process_campaign_delivery())
+            self.assertEqual(failed_send.call_count, 1)
+            self.assertFalse(self.bot.process_campaign_delivery())
+            self.assertEqual(failed_send.call_count, 1)
+        self.assertEqual(
+            self.db.one("SELECT status FROM deliveries")["status"], "pending"
+        )
+        self.assertGreater(float(self.db.meta("campaign_retry_until")), time.time())
+        self.db.close()
+        self.db = Store(Path(self.tmp.name) / "data" / "test.sqlite3")
+        self.bot = CafeBot(self.api, self.db, [10], self.settings)
+        self.assertEqual(
+            self.db.one("SELECT status FROM deliveries")["status"], "pending"
+        )
+        self.db.set_meta("campaign_retry_until", 0)
+        self.bot.process_campaign_delivery()
+        self.assertEqual(self.db.one("SELECT status FROM deliveries")["status"], "sent")
+
+    def test_restart_does_not_resend_uncertain_delivery(self):
+        cid = self.new_customer()
+        self.connect_customer(cid)
+        self.send(20, callback="opt:1")
+        campaign = self.db.draft_campaign(10, "پیام نمونه", [cid])
+        self.send(10, callback=f"sendcampaign:{campaign}")
+        self.db.write(
+            "UPDATE deliveries SET status='sending' WHERE campaign_id=?", campaign
+        )
+        self.db.close()
+        self.db = Store(Path(self.tmp.name) / "data" / "test.sqlite3")
+        self.bot = CafeBot(self.api, self.db, [10], self.settings)
+        self.assertEqual(
+            self.db.one("SELECT status FROM deliveries")["status"], "unknown"
+        )
+        self.assertFalse(self.bot.process_campaign_delivery())
+
+    def test_feedback_flood_is_limited_without_persistent_tracking(self):
+        for i in range(4):
+            self.send(20, callback="suggest" if i % 2 == 0 else "anonymous")
+            self.send(20, "پیام نمونه")
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM feedback")["n"], 3)
+        self.assertIn("صبر", self.api.messages[-1][1])
+        self.send(21, callback="suggest")
+        self.send(21, "پیام دیگر")
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM feedback")["n"], 4)
+
+    def test_confirmed_admin_customer_deletion(self):
+        cid = self.new_customer()
+        self.connect_customer(cid)
+        self.send(10, callback=f"newvisit:{cid}")
+        self.send(10, callback=f"visitnow:{cid}")
+        vid = self.db.one("SELECT id FROM visits")["id"]
+        oid = self.db.insert_record("orders", (vid, "نمونه", 1, 100, 900))
+        expiry = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        did = self.db.insert_record(
+            "discounts", (cid, "TEST-ONLY", "percent", 5, expiry, 1, now(), 901)
+        )
+        self.db.redeem(did, 10, 902)
+        self.db.draft_campaign(10, "نمونه", [cid])
+        self.send(20, callback=f"deletecustomer:{cid}")
+        self.send(10, callback=f"confirmdelete:{cid}")
+        self.assertIsNotNone(self.db.customer(cid))
+        self.send(10, callback=f"deletecustomer:{cid}")
+        self.send(10, callback=f"confirmdelete:{cid}")
+        self.assertIsNone(self.db.customer(cid))
+        for table in ("visits", "orders", "discounts", "redemptions", "deliveries"):
+            self.assertEqual(self.db.one(f"SELECT COUNT(*) AS n FROM {table}")["n"], 0)
+        new = self.db.insert_record(
+            "customers", ("مشتری", "دوم", "+12025550124", now())
+        )
+        self.assertGreater(new, cid)
+        new_visit = self.db.insert_record("visits", (new, now(), 903))
+        self.assertGreater(new_visit, vid)
+        self.assertGreater(
+            self.db.insert_record("orders", (new_visit, "نمونه", 1, 100, 904)), oid
+        )
+        self.assertGreater(
+            self.db.insert_record(
+                "discounts", (new, "TEST-NEW", "percent", 5, expiry, 1, now(), 905)
+            ),
+            did,
+        )
+
+    def test_expired_discount_cannot_be_redeemed(self):
+        cid = self.new_customer()
+        expiry = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        did = self.db.insert_record(
+            "discounts", (cid, "TEST-EXPIRED", "percent", 5, expiry, 1, now(), 906)
+        )
+        with self.assertRaises(ValueError):
+            self.db.redeem(did, 10, 907)
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM redemptions")["n"], 0)
+
+    def test_backup_retention_preserves_latest_and_unrelated_files(self):
+        directory = Path(self.tmp.name) / "backups"
+        directory.mkdir()
+        old = directory / "cafe-2000-01-01.sqlite3"
+        old.write_bytes(b"synthetic")
+        current = self.db.backup(directory)
+        unrelated = directory / "personal.sqlite3"
+        unrelated.write_bytes(b"synthetic")
+        self.assertEqual(self.db.prune_backups(directory, 0), 0)
+        self.assertTrue(old.exists())
+        self.assertEqual(self.db.prune_backups(directory, 30), 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(current.exists())
+        self.assertTrue(unrelated.exists())
+
+    def test_telegram_errors_preserve_retry_delay_without_exposing_url(self):
+        api = Telegram("123:DEMO_PLACEHOLDER")
+        error = HTTPError(
+            "https://example.invalid/private-token",
+            429,
+            "rate limit",
+            {},
+            io.BytesIO(b'{"parameters":{"retry_after":17}}'),
+        )
+        with patch("telegram_api.urlopen", side_effect=error):
+            with self.assertRaises(TelegramError) as raised:
+                api.send(20, "test message")
+        self.assertEqual(raised.exception.code, 429)
+        self.assertEqual(raised.exception.retry_after, 17)
+        self.assertNotIn("private-token", str(raised.exception))
+        with patch("telegram_api.urlopen") as response:
+            response.return_value.__enter__.return_value = io.BytesIO(b"[]")
+            with self.assertRaises(TelegramError):
+                api.send(20, "test message")
+
+    def test_admin_can_cancel_remaining_campaign(self):
+        cid = self.new_customer()
+        self.connect_customer(cid)
+        self.send(20, callback="opt:1")
+        campaign = self.db.draft_campaign(10, "پیام نمونه", [cid])
+        self.send(10, callback=f"sendcampaign:{campaign}")
+        self.send(20, callback=f"cancelcampaign:{campaign}")
+        self.assertEqual(
+            self.db.one("SELECT status FROM campaigns")["status"], "sending"
+        )
+        self.send(10, callback=f"cancelcampaign:{campaign}")
+        self.assertEqual(
+            self.db.one("SELECT status FROM campaigns")["status"], "cancelled"
+        )
+        self.assertFalse(self.bot.process_campaign_delivery())
+        self.assertEqual(
+            self.db.one("SELECT status FROM deliveries")["status"], "skipped"
+        )
 
     def test_calendar_phone(self):
         self.assertEqual(normalize_phone("+۱۲۰۲-۵۵۵-۰۱۲۳"), "+12025550123")

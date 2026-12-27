@@ -27,17 +27,28 @@ class Telegram:
         except HTTPError as error:
             try:
                 result = json.load(error)
-                retry_after = result.get("parameters", {}).get("retry_after")
-            except (ValueError, OSError):
+                parameters = result.get("parameters", {})
+                retry_after = (
+                    parameters.get("retry_after")
+                    if isinstance(parameters, dict)
+                    else None
+                )
+            except (ValueError, OSError, AttributeError):
                 retry_after = None
             raise TelegramError(error.code, retry_after) from None
         except (URLError, OSError, ValueError):
             raise TelegramError() from None
-        if not result.get("ok"):
+        if not isinstance(result, dict):
+            raise TelegramError()
+        if result.get("ok") is not True:
+            parameters = result.get("parameters")
+            code = result.get("error_code")
             raise TelegramError(
-                result.get("error_code"),
-                result.get("parameters", {}).get("retry_after"),
+                code if type(code) is int else None,
+                parameters.get("retry_after") if isinstance(parameters, dict) else None,
             )
+        if "result" not in result:
+            raise TelegramError()
         return result["result"]
 
     def send(self, chat, text, markup=None):
@@ -56,10 +67,11 @@ class Telegram:
         except TelegramError:
             pass
 
-    def updates(self, offset):
+    def updates(self, offset, *, timeout=25):
         return self.call(
             "getUpdates",
             offset=offset,
-            timeout=25,
+            timeout=timeout,
+            limit=100,
             allowed_updates=["message", "callback_query"],
         )

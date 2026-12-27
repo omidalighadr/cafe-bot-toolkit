@@ -6,7 +6,7 @@ import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-
+from tempfile import NamedTemporaryFile
 
 DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
@@ -126,7 +126,11 @@ PRAGMA user_version = 1;
 
 class Store:
     def __init__(self, path, *, loyalty_visits=3, loyalty_days=60):
-        if type(loyalty_visits) is not int or type(loyalty_days) is not int or not (1 <= loyalty_visits <= 3650 and 1 <= loyalty_days <= 3650):
+        if (
+            type(loyalty_visits) is not int
+            or type(loyalty_days) is not int
+            or not (1 <= loyalty_visits <= 3650 and 1 <= loyalty_days <= 3650)
+        ):
             raise ValueError("Invalid loyalty configuration")
         self.loyalty_visits = loyalty_visits
         self.loyalty_days = loyalty_days
@@ -148,10 +152,12 @@ class Store:
             self.db.execute(
                 "UPDATE deliveries SET status='unknown' WHERE status='sending'"
             )
+            # Pending recipients were never sent anything and may safely resume.
             self.db.execute(
-                "UPDATE deliveries SET status='skipped' WHERE status='pending' AND campaign_id IN (SELECT id FROM campaigns WHERE status='sending')"
+                """UPDATE campaigns SET status='done' WHERE status='sending'
+                AND NOT EXISTS (SELECT 1 FROM deliveries WHERE campaign_id=campaigns.id
+                                AND status IN ('pending','sending'))"""
             )
-            self.db.execute("UPDATE campaigns SET status='done' WHERE status='sending'")
 
     def one(self, sql, *params):
         return self.db.execute(sql, params).fetchone()
@@ -193,7 +199,9 @@ class Store:
         return self.one("SELECT * FROM customers WHERE id=?", customer_id)
 
     def cutoff(self):
-        return (datetime.now(timezone.utc) - timedelta(days=self.loyalty_days)).isoformat(timespec="seconds")
+        return (
+            datetime.now(timezone.utc) - timedelta(days=self.loyalty_days)
+        ).isoformat(timespec="seconds")
 
     def rank(self, *, loyal=False, search=None, limit=15, offset=0):
         sql = """SELECT c.*, COUNT(v.id) AS visits, MAX(v.visited_at) AS last_visit,
@@ -236,6 +244,73 @@ class Store:
         except sqlite3.IntegrityError:
             raise ValueError("حساب تلگرام قبلاً به پرونده دیگری متصل است.") from None
         return row["id"]
+
+    RECORD_FIELDS = {
+        "customers": ("first_name", "last_name", "phone", "created_at"),
+        "visits": ("customer_id", "visited_at", "source_update"),
+        "orders": ("visit_id", "description", "quantity", "amount", "source_update"),
+        "discounts": (
+            "customer_id",
+            "code",
+            "kind",
+            "amount",
+            "expires_at",
+            "max_uses",
+            "created_at",
+            "source_update",
+        ),
+    }
+
+    def insert_record(self, table, values, *, ignore_duplicate=False):
+        """Use non-recycled IDs after deletions so old callback buttons stay stale."""
+        fields = self.RECORD_FIELDS[table]
+        if len(values) != len(fields):
+            raise ValueError("Invalid record values")
+        clause = "INSERT OR IGNORE" if ignore_duplicate else "INSERT"
+        columns = ",".join(fields)
+        placeholders = ",".join("?" for _ in fields)
+        sql = f"""{clause} INTO {table}(id,{columns})
+            SELECT MAX(COALESCE(MAX(id),0),COALESCE(
+                (SELECT CAST(value AS INTEGER) FROM metadata WHERE key=?),0))+1,
+                {placeholders} FROM {table}"""
+        return self.write(sql, f"highwater_{table}", *values)
+
+    def delete_customer(self, customer_id):
+        """Remove a customer and their visits, orders, discounts and deliveries."""
+        with self.db:
+            for table in self.RECORD_FIELDS:
+                self.db.execute(
+                    f"""INSERT INTO metadata(key,value)
+                    SELECT ?, CAST(COALESCE(MAX(id),0) AS TEXT) FROM {table} WHERE 1
+                    ON CONFLICT(key) DO UPDATE SET value=CAST(
+                        MAX(CAST(metadata.value AS INTEGER),CAST(excluded.value AS INTEGER)) AS TEXT)""",
+                    (f"highwater_{table}",),
+                )
+            if not self.customer(customer_id):
+                raise ValueError("پرونده پیدا نشد.")
+            campaigns = [
+                row[0]
+                for row in self.db.execute(
+                    "SELECT campaign_id FROM deliveries WHERE customer_id=?",
+                    (customer_id,),
+                )
+            ]
+            self.db.execute(
+                "DELETE FROM deliveries WHERE customer_id=?", (customer_id,)
+            )
+            self.db.executemany(
+                """DELETE FROM campaigns WHERE id=? AND NOT EXISTS
+                (SELECT 1 FROM deliveries WHERE campaign_id=campaigns.id)""",
+                [(campaign,) for campaign in campaigns],
+            )
+            self.db.execute(
+                """DELETE FROM redemptions WHERE discount_id IN
+                (SELECT id FROM discounts WHERE customer_id=?)
+                OR visit_id IN (SELECT id FROM visits WHERE customer_id=?)""",
+                (customer_id, customer_id),
+            )
+            self.db.execute("DELETE FROM discounts WHERE customer_id=?", (customer_id,))
+            self.db.execute("DELETE FROM customers WHERE id=?", (customer_id,))
 
     def discounts(self, customer_id):
         return self.all(
@@ -286,24 +361,63 @@ class Store:
         target = directory / ("cafe-" + date + ".sqlite3")
         if target.exists():
             return target
-        temporary = target.with_suffix(".tmp")
-        copy = sqlite3.connect(temporary)
+        with NamedTemporaryFile(
+            dir=directory, prefix=".cafe-backup-", suffix=".tmp", delete=False
+        ) as file:
+            temporary = Path(file.name)
         try:
-            self.db.backup(copy)
-            # Backups preserve message content without retaining anonymous routes.
-            copy.execute("PRAGMA secure_delete=ON")
-            with copy:
-                copy.execute("UPDATE feedback SET sender_id=NULL WHERE anonymous=1")
-                copy.execute("DELETE FROM sessions WHERE step='anonymous'")
-            copy.execute("VACUUM")
-            result = copy.execute("PRAGMA integrity_check").fetchone()[0]
-            if result != "ok":
-                raise RuntimeError("اعتبارسنجی پشتیبان ناموفق بود.")
+            copy = sqlite3.connect(temporary)
+            try:
+                self.db.backup(copy)
+                # Backups preserve message content without retaining anonymous routes.
+                copy.execute("PRAGMA secure_delete=ON")
+                with copy:
+                    copy.execute("UPDATE feedback SET sender_id=NULL WHERE anonymous=1")
+                    copy.execute("DELETE FROM sessions WHERE step='anonymous'")
+                copy.execute("VACUUM")
+                result = copy.execute("PRAGMA integrity_check").fetchone()[0]
+                if result != "ok":
+                    raise RuntimeError("اعتبارسنجی پشتیبان ناموفق بود.")
+            finally:
+                copy.close()
+            os.chmod(temporary, 0o600)
+            temporary.replace(target)
         finally:
-            copy.close()
-        os.chmod(temporary, 0o600)
-        temporary.replace(target)
+            temporary.unlink(missing_ok=True)
         return target
+
+    def prune_backups(self, directory, retention_days):
+        """Expire dated toolkit backups only when retention is explicitly enabled."""
+        if type(retention_days) is not int or retention_days < 0:
+            raise ValueError("Invalid backup retention")
+        if retention_days == 0:
+            return 0
+        limit = datetime.now(timezone.utc) - timedelta(days=retention_days)
+        candidates = []
+        for path in Path(directory).glob("cafe-*.sqlite3"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            match = re.fullmatch(
+                r"cafe-(\d{4}-\d{2}-\d{2}(?:_\d{2}-\d{2}-\d{2})?)\.sqlite3",
+                path.name,
+            )
+            if not match:
+                continue
+            stamp = match[1]
+            try:
+                date = datetime.strptime(
+                    stamp, "%Y-%m-%d_%H-%M-%S" if "_" in stamp else "%Y-%m-%d"
+                ).replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            candidates.append((date, path))
+        removed = 0
+        # Always keep the newest backup, including when all backups are old.
+        for date, path in sorted(candidates, reverse=True)[1:]:
+            if date < limit:
+                path.unlink(missing_ok=True)
+                removed += 1
+        return removed
 
     def close(self):
         self.db.close()

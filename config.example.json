@@ -3,6 +3,7 @@
   "currency": "تومان",
   "loyalty_visits": 3,
   "loyalty_days": 60,
+  "backup_retention_days": 30,
   "menu": {
     "drinks": {
       "title": "☕ نوشیدنی‌ها",

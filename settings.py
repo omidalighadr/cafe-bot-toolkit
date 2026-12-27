@@ -1,9 +1,9 @@
 """Load a cafe's public-facing business settings from a local JSON file."""
 
-from dataclasses import dataclass
 import json
-from pathlib import Path
 import re
+from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -13,6 +13,7 @@ class Settings:
     loyalty_visits: int
     loyalty_days: int
     menu: dict
+    backup_retention_days: int = 0
 
     @property
     def welcome(self):
@@ -29,6 +30,9 @@ def load_settings(path):
     for key in ("loyalty_visits", "loyalty_days"):
         if type(data.get(key)) is not int or not 1 <= data[key] <= 3650:
             raise ValueError(f"{key} must be an integer from 1 to 3650")
+    retention = data.get("backup_retention_days", 0)
+    if type(retention) is not int or not 0 <= retention <= 3650:
+        raise ValueError("backup_retention_days must be an integer from 0 to 3650")
     menu = data.get("menu")
     if not isinstance(menu, dict):
         raise ValueError("menu must be an object")
@@ -47,5 +51,11 @@ def load_settings(path):
             price = item.get("price")
             if price is not None and (type(price) is not int or price < 0):
                 raise ValueError("Menu prices must be nonnegative integers or null")
-    return Settings(data["cafe_name"], data["currency"], data["loyalty_visits"],
-                    data["loyalty_days"], menu)
+    return Settings(
+        data["cafe_name"],
+        data["currency"],
+        data["loyalty_visits"],
+        data["loyalty_days"],
+        menu,
+        retention,
+    )
