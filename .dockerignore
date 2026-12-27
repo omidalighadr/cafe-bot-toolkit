@@ -1,0 +1,15 @@
+.git
+.env
+.env.*
+config.json
+private/
+data/
+backups/
+.venv/
+__pycache__/
+**/__pycache__/
+*.sqlite*
+*.db*
+*.log
+.pytest_cache/
+.ruff_cache/

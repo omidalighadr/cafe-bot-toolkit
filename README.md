@@ -4,7 +4,9 @@
 
 **A configurable Persian Telegram bot for cafe customer relationships and loyalty.**
 
-Customer records · Orders · Anonymous feedback · Discounts · Messaging
+Customer records · Orders · Feedback · Discounts · Messaging
+
+[![Toolkit checks](https://github.com/omidalighadr/cafe-bot-toolkit/actions/workflows/ci.yml/badge.svg)](https://github.com/omidalighadr/cafe-bot-toolkit/actions/workflows/ci.yml)
 
 </div>
 
@@ -13,19 +15,23 @@ Python modules into an existing application. The demonstration configuration
 contains fictional menu entries and prices. Each deployment supplies its own
 business details, Telegram bot credentials and administrator IDs.
 
+![Offline preview of customer, loyalty and administrator screens using fictional data](docs/demo-preview.png)
+
+The preview renders the toolkit’s actual message text and keyboard labels with synthetic data.
+
 ## What you can build
 
 | Feature | Behavior |
 | --- | --- |
-| Customer records | Register and find customers by name or normalized phone number. |
+| Customer records | Register, search and remove customer records after administrator confirmation. |
 | Visits and orders | Record visit dates, order descriptions, quantities and total amounts. |
 | Loyalty | Rank customers and define eligibility by visits within a configurable period. |
 | Feedback | Receive suggestions and anonymous messages, close conversations and send replies. |
 | Discounts | Issue percentage or fixed-amount codes with expiry and redemption limits. |
-| Messaging | Preview individual or selected group messages, confirm delivery and track outcomes. |
+| Messaging | Preview and queue individual or group messages, process opt-outs between sends, retry rate-limited deliveries and track outcomes. |
 | Customer club | Link a Telegram account using its shared contact and manage message preferences. |
 | Menu | Render configurable categories, descriptions and prices in Persian. |
-| Backups | Use SQLite backups with integrity checks and remove anonymous routing IDs from backup copies. |
+| Backups | Use SQLite backups with integrity checks, optional retention and removal of anonymous routing IDs from backup copies. |
 
 ## Requirements
 
@@ -72,13 +78,19 @@ A price of `null` displays an invitation to ask for the current price.
 | `currency` | Display label for amounts |
 | `loyalty_visits` | Minimum visits to qualify as loyal |
 | `loyalty_days` | Rolling eligibility period in days |
+| `backup_retention_days` | Age in days for automatic cleanup of toolkit backups. Zero or omitted disables cleanup. |
 | `menu` | Section keys, titles, list of named items and prices, optional section note |
 
 ## Reuse the implementation
 
 | Module | Responsibility |
 | --- | --- |
-| `bot.py` | Telegram interaction, administrator authorization and feature workflows |
+| `bot.py` | Polling, update handling, public menus and bot composition |
+| `handlers/router.py` | Callback validation and administrator routing |
+| `handlers/customers.py` | Customer records, visits, orders and loyalty views |
+| `handlers/discounts.py` | Discount creation, redemption and history |
+| `handlers/campaigns.py` | Campaign queue, previews, consent checks and delivery |
+| `handlers/feedback.py` | Suggestions, anonymous feedback and replies |
 | `storage.py` | SQLite schema, transactions, customer search, rankings, discounts, campaigns and backups |
 | `cafe_menu.py` | Menu rendering |
 | `settings.py` | Business configuration validation |
@@ -115,7 +127,7 @@ finally:
 | Visits and orders | `visits`, `visit`, `create_visit`, `admin_text` | visits, orders |
 | Feedback | `feedback_text`, `feedback_card`, `admin_callback` | feedback, feedback_replies |
 | Discounts | `discount_list`, `redeem_preview`, `admin_text` | `Store.discounts`, `Store.redeem` |
-| Messaging | `selection`, `preview`, `deliver`, `campaign_detail` | `Store.draft_campaign`, campaigns, deliveries |
+| Messaging | `selection`, `preview`, `deliver`, `process_campaign_delivery`, `campaign_detail` | `Store.draft_campaign`, campaigns, deliveries |
 
 Use `CafeBot.handle(update)` as the normal Telegram entry point. The
 workflow methods expect the associated session and authorization checks, so
@@ -145,13 +157,65 @@ python bot.py --backup
 
 Backups are stored locally under `backups/`. Automatic backups are created while
 the bot is running. Copy backups to suitable private storage and verify a restore
-before relying on them.
+before relying on them. The example configuration keeps 30 days of the
+toolkit's dated backup files. The newest backup is always retained. Existing
+configurations that omit the retention setting continue to keep their backups.
+
+Administrators can delete a customer via the profile after confirming the
+operation. The customer record, visits, orders, discounts, redemptions and
+associated delivery records are removed. Existing backup copies age out
+according to the configured retention policy. Independent feedback
+conversations have their own lifecycle.
+
+Feedback submissions are limited to three per chat within a rolling
+five-minute window. The short-lived counter is held in memory and resets
+when the process restarts.
+
+## Campaign delivery
+
+A confirmation queues a campaign in SQLite. The polling process handles
+incoming updates and sends at most one recipient per polling iteration.
+The linked account and marketing consent are checked before that send;
+revoking consent skips subsequent queued deliveries. A delivery already in
+flight may still arrive.
+
+A Telegram 429 response is retried after its supplied delay. Pending
+deliveries resume after a restart. A delivery interrupted while in flight is
+recorded as unknown, avoiding an automatic duplicate send. Administrators
+can cancel unsent recipients and view the campaign history.
+
+## Run in Docker
+
+Build the image locally, create private data and backup directories, and
+export the same credentials as in the quick start. The host UID and GID
+allow the non-root process to access your mounted files on Linux and macOS.
+
+```sh
+docker build -t cafe-bot-toolkit .
+mkdir -p data backups
+chmod 700 data backups
+source .env
+docker run --rm --user "$(id -u):$(id -g)" \
+  --env TELEGRAM_BOT_TOKEN --env TELEGRAM_ADMIN_IDS \
+  --mount "type=bind,src=$PWD/config.json,dst=/app/config.json,readonly" \
+  --mount "type=bind,src=$PWD/data,dst=/app/data" \
+  --mount "type=bind,src=$PWD/backups,dst=/app/backups" \
+  cafe-bot-toolkit
+```
+
+Use a single polling process per bot and data directory.
 
 ## Development
 
 ```sh
+python -m pip install -r requirements-dev.txt
+ruff check .
+ruff format --check .
 python -B -m unittest discover -s tests -v
 ```
+
+The GitHub Actions workflow runs lint, format and tests on Python 3.10 and
+3.12, and builds and smoke-tests the Docker image.
 
 The tests use synthetic customer records and a fake Telegram adapter. They do
 not contact Telegram or require real credentials.
