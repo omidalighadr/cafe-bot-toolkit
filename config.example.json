@@ -1,0 +1,21 @@
+{
+  "cafe_name": "کافه نمونه",
+  "currency": "تومان",
+  "loyalty_visits": 3,
+  "loyalty_days": 60,
+  "menu": {
+    "drinks": {
+      "title": "☕ نوشیدنی‌ها",
+      "items": [
+        {"name": "نوشیدنی نمونه", "price": 10000},
+        {"name": "نوشیدنی روز", "price": null}
+      ]
+    },
+    "food": {
+      "title": "🍰 خوراکی‌ها",
+      "items": [
+        {"name": "خوراکی نمونه", "price": 20000}
+      ]
+    }
+  }
+}
