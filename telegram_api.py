@@ -68,10 +68,13 @@ class Telegram:
             pass
 
     def updates(self, offset, *, timeout=25):
-        return self.call(
+        updates = self.call(
             "getUpdates",
             offset=offset,
             timeout=timeout,
             limit=100,
             allowed_updates=["message", "callback_query"],
         )
+        if not isinstance(updates, list):
+            raise TelegramError()
+        return updates

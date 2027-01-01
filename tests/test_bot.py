@@ -460,6 +460,18 @@ class BotTest(unittest.TestCase):
             with self.assertRaises(TelegramError):
                 api.send(20, "test message")
 
+    def test_telegram_polling_rejects_non_list_results(self):
+        api = Telegram("123:DEMO_PLACEHOLDER")
+        for malformed in (None, {}, "unexpected", 3):
+            with (
+                self.subTest(result=malformed),
+                patch.object(api, "call", return_value=malformed),
+            ):
+                with self.assertRaises(TelegramError):
+                    api.updates(10)
+        with patch.object(api, "call", return_value=[{"update_id": 10}]):
+            self.assertEqual(api.updates(10), [{"update_id": 10}])
+
     def test_admin_can_cancel_remaining_campaign(self):
         cid = self.new_customer()
         self.connect_customer(cid)
