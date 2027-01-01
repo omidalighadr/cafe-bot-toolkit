@@ -488,6 +488,21 @@ class BotTest(unittest.TestCase):
             _token, admins = load_config()
         self.assertEqual(admins, [20, 10, 30])
 
+    def test_menu_configuration_rejects_blank_labels(self):
+        source = Path(__file__).resolve().parents[1] / "config.example.json"
+        path = Path(self.tmp.name) / "config.json"
+        for field in ("title", "name"):
+            with self.subTest(field=field):
+                data = json.loads(source.read_text(encoding="utf-8"))
+                section = next(iter(data["menu"].values()))
+                if field == "title":
+                    section["title"] = "  "
+                else:
+                    section["items"][0]["name"] = "  "
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "nonempty"):
+                    load_settings(path)
+
     def test_admin_can_cancel_remaining_campaign(self):
         cid = self.new_customer()
         self.connect_customer(cid)

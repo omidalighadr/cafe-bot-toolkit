@@ -39,15 +39,23 @@ def load_settings(path):
     for key, section in menu.items():
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", key):
             raise ValueError("Invalid menu section key")
-        if not isinstance(section, dict) or not isinstance(section.get("title"), str):
-            raise ValueError("Each menu section requires a title")
+        if (
+            not isinstance(section, dict)
+            or not isinstance(section.get("title"), str)
+            or not section["title"].strip()
+        ):
+            raise ValueError("Each menu section requires a nonempty title")
         if "note" in section and not isinstance(section["note"], str):
             raise ValueError("Menu notes must be strings")
         if not isinstance(section.get("items"), list):
             raise ValueError("Each menu section requires an items array")
         for item in section["items"]:
-            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
-                raise ValueError("Each item requires a name")
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("name"), str)
+                or not item["name"].strip()
+            ):
+                raise ValueError("Each item requires a nonempty name")
             price = item.get("price")
             if price is not None and (type(price) is not int or price < 0):
                 raise ValueError("Menu prices must be nonnegative integers or null")
