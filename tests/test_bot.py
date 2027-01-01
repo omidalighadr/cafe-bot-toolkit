@@ -472,6 +472,13 @@ class BotTest(unittest.TestCase):
         with patch.object(api, "call", return_value=[{"update_id": 10}]):
             self.assertEqual(api.updates(10), [{"update_id": 10}])
 
+    def test_telegram_error_normalizes_invalid_retry_delays(self):
+        for value in (None, True, 0, -1, "17", []):
+            with self.subTest(value=value):
+                self.assertIsNone(TelegramError(429, value).retry_after)
+        self.assertEqual(TelegramError(429, 17).retry_after, 17)
+        self.assertIsNone(TelegramError("429").code)
+
     def test_admin_can_cancel_remaining_campaign(self):
         cid = self.new_customer()
         self.connect_customer(cid)

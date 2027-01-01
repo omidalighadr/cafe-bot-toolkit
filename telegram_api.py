@@ -8,8 +8,10 @@ from urllib.request import Request, urlopen
 class TelegramError(Exception):
     def __init__(self, code=None, retry_after=None):
         super().__init__("ارتباط با تلگرام ناموفق بود.")
-        self.code = code
-        self.retry_after = retry_after
+        self.code = code if type(code) is int else None
+        self.retry_after = (
+            retry_after if type(retry_after) is int and retry_after > 0 else None
+        )
 
 
 class Telegram:
