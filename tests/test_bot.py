@@ -4,9 +4,11 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 from urllib.error import HTTPError
 
@@ -476,6 +478,65 @@ class BotTest(unittest.TestCase):
         self.assertEqual(
             self.db.one("SELECT status FROM deliveries")["status"], "skipped"
         )
+
+    def test_campaign_ids_are_not_reused_after_customer_deletion(self):
+        cid = self.new_customer()
+        first = self.db.draft_campaign(10, "old message", [cid])
+        self.db.delete_customer(cid)
+        self.assertIsNone(self.db.one("SELECT id FROM campaigns WHERE id=?", first))
+        second_customer = self.new_customer()
+        second = self.db.draft_campaign(10, "new message", [second_customer])
+        self.assertGreater(second, first)
+        self.send(10, callback=f"sendcampaign:{first}")
+        self.assertEqual(
+            self.db.one("SELECT status FROM campaigns WHERE id=?", second)["status"],
+            "draft",
+        )
+
+    def test_concurrent_discount_redemption_respects_limit(self):
+        cid = self.new_customer()
+        expiry = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        discount = self.db.insert_record(
+            "discounts", (cid, "ONE-USE", "percent", 10, expiry, 1, now(), 900)
+        )
+        barrier = Barrier(2)
+
+        def redeem(update):
+            store = Store(self.db.path)
+            try:
+                barrier.wait(timeout=5)
+                try:
+                    store.redeem(discount, 10, update)
+                    return True
+                except ValueError:
+                    return False
+            finally:
+                store.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(redeem, (901, 902)))
+        self.assertEqual(outcomes.count(True), 1)
+        self.assertEqual(self.db.one("SELECT COUNT(*) AS n FROM redemptions")["n"], 1)
+
+    def test_concurrent_account_linking_has_one_winner(self):
+        cid = self.new_customer()
+        barrier = Barrier(2)
+
+        def connect(account):
+            store = Store(self.db.path)
+            try:
+                barrier.wait(timeout=5)
+                try:
+                    return store.connect_customer("+12025550123", account, "fixture")
+                except ValueError:
+                    return None
+            finally:
+                store.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(connect, (20, 21)))
+        self.assertEqual(outcomes.count(cid), 1)
+        self.assertIn(self.db.customer(cid)["telegram_id"], (20, 21))
 
     def test_calendar_phone(self):
         self.assertEqual(normalize_phone("+۱۲۰۲-۵۵۵-۰۱۲۳"), "+12025550123")

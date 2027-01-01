@@ -226,29 +226,33 @@ class Store:
         return self.all(sql, *params, limit, offset)
 
     def connect_customer(self, phone, telegram_id, username):
-        row = self.one("SELECT * FROM customers WHERE phone=?", phone)
-        if not row:
-            raise ValueError("پرونده‌ای با این شماره پیدا نشد. از کافه بخواه ثبتت کند.")
-        if row["telegram_id"] not in (None, telegram_id):
-            raise ValueError(
-                "این پرونده قبلاً به حساب دیگری متصل شده است. با مدیر کافه هماهنگ کن."
-            )
         try:
-            self.write(
-                "UPDATE customers SET telegram_id=?,telegram_username=?,linked_at=COALESCE(linked_at,?) WHERE id=?",
-                telegram_id,
-                username,
-                now(),
-                row["id"],
-            )
+            with self.db:
+                # Match and update in one statement to prevent concurrent linking
+                # requests from overwriting the first account.
+                result = self.db.execute(
+                    """UPDATE customers SET telegram_id=?,telegram_username=?,linked_at=COALESCE(linked_at,?)
+                    WHERE phone=? AND (telegram_id IS NULL OR telegram_id=?)""",
+                    (telegram_id, username, now(), phone, telegram_id),
+                )
+                row = self.one("SELECT id FROM customers WHERE phone=?", phone)
+                if not row:
+                    raise ValueError(
+                        "پرونده‌ای با این شماره پیدا نشد. از کافه بخواه ثبتت کند."
+                    )
+                if not result.rowcount:
+                    raise ValueError(
+                        "این پرونده قبلاً به حساب دیگری متصل شده است. با مدیر کافه هماهنگ کن."
+                    )
+                return row["id"]
         except sqlite3.IntegrityError:
             raise ValueError("حساب تلگرام قبلاً به پرونده دیگری متصل است.") from None
-        return row["id"]
 
     RECORD_FIELDS = {
         "customers": ("first_name", "last_name", "phone", "created_at"),
         "visits": ("customer_id", "visited_at", "source_update"),
         "orders": ("visit_id", "description", "quantity", "amount", "source_update"),
+        "campaigns": ("admin_id", "body", "created_at"),
         "discounts": (
             "customer_id",
             "code",
@@ -263,6 +267,10 @@ class Store:
 
     def insert_record(self, table, values, *, ignore_duplicate=False):
         """Use non-recycled IDs after deletions so old callback buttons stay stale."""
+        with self.db:
+            return self._insert_record(table, values, ignore_duplicate=ignore_duplicate)
+
+    def _insert_record(self, table, values, *, ignore_duplicate=False):
         fields = self.RECORD_FIELDS[table]
         if len(values) != len(fields):
             raise ValueError("Invalid record values")
@@ -273,7 +281,7 @@ class Store:
             SELECT MAX(COALESCE(MAX(id),0),COALESCE(
                 (SELECT CAST(value AS INTEGER) FROM metadata WHERE key=?),0))+1,
                 {placeholders} FROM {table}"""
-        return self.write(sql, f"highwater_{table}", *values)
+        return self.db.execute(sql, (f"highwater_{table}", *values)).lastrowid
 
     def delete_customer(self, customer_id):
         """Remove a customer and their visits, orders, discounts and deliveries."""
@@ -321,31 +329,27 @@ class Store:
         )
 
     def redeem(self, discount_id, admin_id, update_id):
+        timestamp = now()
         with self.db:
-            existing = self.db.execute(
-                "SELECT id FROM redemptions WHERE source_update=?", (update_id,)
-            ).fetchone()
-            if existing:
-                return
-            d = self.db.execute(
-                """SELECT d.*,COUNT(r.id) AS used FROM discounts d LEFT JOIN redemptions r ON r.discount_id=d.id WHERE d.id=? GROUP BY d.id""",
-                (discount_id,),
-            ).fetchone()
-            if not d or d["expires_at"] <= now() or d["used"] >= d["max_uses"]:
-                raise ValueError(
-                    "این کد منقضی شده یا تعداد استفاده مجاز آن تمام شده است."
-                )
-            self.db.execute(
-                "INSERT INTO redemptions(discount_id,redeemed_at,admin_id,source_update) VALUES (?,?,?,?)",
-                (discount_id, now(), admin_id, update_id),
+            # The INSERT takes the SQLite write lock before evaluating the use
+            # limit, expiry and idempotency conditions.
+            result = self.db.execute(
+                """INSERT INTO redemptions(discount_id,redeemed_at,admin_id,source_update)
+                SELECT d.id,?,?,? FROM discounts d
+                WHERE d.id=? AND d.expires_at>?
+                AND (SELECT COUNT(*) FROM redemptions WHERE discount_id=d.id)<d.max_uses
+                AND NOT EXISTS (SELECT 1 FROM redemptions WHERE source_update=?)""",
+                (timestamp, admin_id, update_id, discount_id, timestamp, update_id),
             )
+            if result.rowcount:
+                return
+            if self.one("SELECT id FROM redemptions WHERE source_update=?", update_id):
+                return
+            raise ValueError("این کد منقضی شده یا تعداد استفاده مجاز آن تمام شده است.")
 
     def draft_campaign(self, admin_id, text, customer_ids):
         with self.db:
-            campaign = self.db.execute(
-                "INSERT INTO campaigns(admin_id,body,created_at) VALUES (?,?,?)",
-                (admin_id, text, now()),
-            ).lastrowid
+            campaign = self._insert_record("campaigns", (admin_id, text, now()))
             self.db.executemany(
                 "INSERT INTO deliveries(campaign_id,customer_id) VALUES (?,?)",
                 [(campaign, cid) for cid in set(customer_ids)],
