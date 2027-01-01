@@ -269,7 +269,7 @@ def load_config():
         ) from None
     if not admins or any(admin <= 0 for admin in admins):
         raise SystemExit("At least one positive administrator ID is required.")
-    return token, admins
+    return token, list(dict.fromkeys(admins))
 
 
 def main():

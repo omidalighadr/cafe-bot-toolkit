@@ -12,7 +12,7 @@ from threading import Barrier
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from bot import CafeBot, process_updates
+from bot import CafeBot, load_config, process_updates
 from calendar_fa import display, parse
 from settings import load_settings
 from storage import Store, normalize_phone, now
@@ -478,6 +478,15 @@ class BotTest(unittest.TestCase):
                 self.assertIsNone(TelegramError(429, value).retry_after)
         self.assertEqual(TelegramError(429, 17).retry_after, 17)
         self.assertIsNone(TelegramError("429").code)
+
+    def test_duplicate_admin_ids_are_removed_in_configured_order(self):
+        environment = {
+            "TELEGRAM_BOT_TOKEN": "123:DEMO_PLACEHOLDER",
+            "TELEGRAM_ADMIN_IDS": "20,10,20,10,30",
+        }
+        with patch.dict("os.environ", environment, clear=True):
+            _token, admins = load_config()
+        self.assertEqual(admins, [20, 10, 30])
 
     def test_admin_can_cancel_remaining_campaign(self):
         cid = self.new_customer()
